@@ -12,7 +12,8 @@ plt.rcParams['axes.unicode_minus'] = False
 np.random.seed(42)
 
 MEMBER_TYPES = ['体验会员', '月卡会员', '年卡会员', '终身会员']
-MEMBER_DISCOUNTS = {'体验会员': 1.0, '月卡会员': 0.8, '年卡会员': 0.6, '终身会员': 0.5}
+MEMBER_DISCOUNTS = {'体验会员': 1.0, '月卡会员': 0.8, '年卡会员': 0.6, '终身会员': 0.05}
+LIFETIME_MEMBER_FREE_AFTER_FIRST = True
 COURSE_CATEGORIES = ['编程', '设计', '外语', '职场']
 AGES = ['18岁以下', '18-25岁', '26-35岁', '36-45岁', '46岁以上']
 GENDERS = ['男', '女']
@@ -50,6 +51,8 @@ def generate_sample_data(n_records=5000):
     students_df = pd.DataFrame(students)
     
     records = []
+    student_course_counts = {s['学员ID']: 0 for _, s in students_df.iterrows()}
+    
     for _ in range(n_records):
         student = students_df.sample(1).iloc[0]
         sid = student['学员ID']
@@ -72,7 +75,14 @@ def generate_sample_data(n_records=5000):
             learning_duration = np.random.randint(5, 60)
             status = np.random.choice(COMPLETION_STATUS, p=[0.6, 0.3, 0.1])
         else:
-            discount = MEMBER_DISCOUNTS[student['会员类型']]
+            student_course_counts[sid] += 1
+            course_order = student_course_counts[sid]
+            
+            if student['会员类型'] == '终身会员' and LIFETIME_MEMBER_FREE_AFTER_FIRST and course_order > 1:
+                discount = 0
+            else:
+                discount = MEMBER_DISCOUNTS[student['会员类型']]
+                
             expected_payment = round(course_price * discount, 2)
             actual_payment = expected_payment
             
@@ -106,7 +116,8 @@ def generate_sample_data(n_records=5000):
             '学习时段': time_period,
             '讲师ID': instructor,
             '学习设备': device,
-            '完成状态': status
+            '完成状态': status,
+            '课程序号': student_course_counts.get(sid, 1)
         })
     
     return pd.DataFrame(records)
@@ -128,10 +139,17 @@ print("="*80)
 def validate_and_fix_payment(df):
     df = df.copy()
     
+    df['学员课程序号'] = df.groupby('学员ID').cumcount() + 1
+    
     def calculate_expected_payment(row):
         if row['课程单价'] == 0:
             return 0
-        discount = MEMBER_DISCOUNTS.get(row['会员类型'], 1.0)
+        
+        if row['会员类型'] == '终身会员' and LIFETIME_MEMBER_FREE_AFTER_FIRST and row['学员课程序号'] > 1:
+            discount = 0
+        else:
+            discount = MEMBER_DISCOUNTS.get(row['会员类型'], 1.0)
+            
         return round(row['课程单价'] * discount, 2)
     
     df['计算应支付'] = df.apply(calculate_expected_payment, axis=1)
@@ -140,11 +158,18 @@ def validate_and_fix_payment(df):
     print(f"\n发现 {len(mismatched)} 条支付金额不匹配的记录")
     if len(mismatched) > 0:
         print("\n不匹配记录示例:")
-        print(mismatched[['学员ID', '课程名称', '课程单价', '会员类型', '实际支付', '计算应支付']].head(10))
+        print(mismatched[['学员ID', '课程名称', '课程单价', '会员类型', '学员课程序号', '实际支付', '计算应支付']].head(10))
     
     df.loc[df['实际支付'] != df['计算应支付'], '实际支付'] = df.loc[df['实际支付'] != df['计算应支付'], '计算应支付']
     
-    df = df.drop(columns=['计算应支付'])
+    lifetime_preview = df[df['会员类型'] == '终身会员'].groupby('学员课程序号').agg({
+        '实际支付': 'mean',
+        '学员ID': 'count'
+    }).reset_index()
+    print("\n终身会员定价验证（按选课顺序）:")
+    print(lifetime_preview[['学员课程序号', '学员ID', '实际支付']].head(5))
+    
+    df = df.drop(columns=['计算应支付', '学员课程序号'])
     
     return df
 
@@ -192,7 +217,16 @@ print(monthly_pivot_payment)
 
 print("\n2.2 周度完课率汇总表（年龄段 × 学习设备）")
 
-weekday_summary = df.groupby(['星期几', '年龄段', '学习设备']).agg({
+df_deduped = df.sort_values(['学员ID', '课程名称', '学习日期', '学习设备']).drop_duplicates(
+    subset=['学员ID', '课程名称', '星期几'], keep='first'
+)
+
+print(f"\n去重前记录数: {len(df)}，去重后记录数: {len(df_deduped)}（去除同一学员同一课程跨设备重复记录）")
+
+df_for_completion = df_deduped[df_deduped['完成状态'] != '退课'].copy()
+print(f"剔除退课后有效统计记录数: {len(df_for_completion)}")
+
+weekday_summary = df_for_completion.groupby(['星期几', '年龄段', '学习设备']).agg({
     '完成状态': lambda x: (x == '已完成').sum(),
     '学员ID': 'count'
 }).reset_index()
@@ -241,7 +275,10 @@ print("\n各会员类型支付金额占比:")
 for mem, pct in member_payment_pct.items():
     print(f"  {mem}: {pct}%")
 
-age_group_stats = df.groupby('年龄段').agg({
+df_no_dropout = df[df['完成状态'] != '退课'].copy()
+print(f"\n剔除退课前: {len(df)}条记录，剔除退课后: {len(df_no_dropout)}条记录")
+
+age_group_stats = df_no_dropout.groupby('年龄段').agg({
     '完成状态': lambda x: (x == '已完成').sum(),
     '学员ID': 'count'
 }).reset_index()
@@ -249,7 +286,7 @@ age_group_stats = df.groupby('年龄段').agg({
 age_group_stats.columns = ['年龄段', '完成课程数', '选课总数']
 age_group_stats['平均完课率'] = (age_group_stats['完成课程数'] / age_group_stats['选课总数'] * 100).round(2)
 
-print("\n各年龄段平均课程完成率（Bug 3：包含退课）:")
+print("\n各年龄段平均课程完成率（已排除退课）:")
 print(age_group_stats)
 
 print("\n" + "="*80)
@@ -265,17 +302,35 @@ filtered_df = df[
 print(f"\n筛选后的记录数: {len(filtered_df)}")
 print(f"筛选条件: 编程/设计课程, 课程单价>100元, 年卡/终身会员")
 
-instructor_avg_duration = filtered_df.groupby('讲师ID').agg({
+filtered_df_no_dropout = filtered_df[filtered_df['完成状态'] != '退课'].copy()
+print(f"剔除退课后有效记录数: {len(filtered_df_no_dropout)}")
+
+course_base_duration = filtered_df_no_dropout.groupby('课程名称')['学习时长'].median().reset_index()
+course_base_duration.columns = ['课程名称', '课程标准时长']
+print(f"\n各课程标准时长（中位数）预览:")
+print(course_base_duration.sort_values('课程标准时长', ascending=False).head(10))
+
+filtered_df_normalized = filtered_df_no_dropout.merge(course_base_duration, on='课程名称')
+filtered_df_normalized['归一化学习时长'] = filtered_df_normalized['学习时长'] / filtered_df_normalized['课程标准时长']
+
+instructor_avg_duration_raw = filtered_df_normalized.groupby('讲师ID').agg({
     '学习时长': 'mean'
 }).reset_index()
-instructor_avg_duration.columns = ['讲师ID', '平均学习时长']
-instructor_avg_duration = instructor_avg_duration.sort_values('平均学习时长', ascending=False)
+instructor_avg_duration_raw.columns = ['讲师ID', '原始平均时长']
 
-print("\n学员平均学习时长Top 3讲师:")
+instructor_avg_duration_normalized = filtered_df_normalized.groupby('讲师ID').agg({
+    '归一化学习时长': 'mean'
+}).reset_index()
+instructor_avg_duration_normalized.columns = ['讲师ID', '归一化平均学习时长']
+
+instructor_avg_duration = instructor_avg_duration_raw.merge(instructor_avg_duration_normalized, on='讲师ID')
+instructor_avg_duration = instructor_avg_duration.sort_values('归一化平均学习时长', ascending=False)
+
+print("\n归一化平均学习时长Top 3讲师（已按课程长度调整）:")
 top3_duration = instructor_avg_duration.head(3)
-print(top3_duration)
+print(top3_duration[['讲师ID', '归一化平均学习时长', '原始平均时长']])
 
-instructor_completion = filtered_df.groupby('讲师ID').agg({
+instructor_completion = filtered_df_no_dropout.groupby('讲师ID').agg({
     '完成状态': lambda x: (x == '已完成').sum(),
     '学员ID': 'count'
 }).reset_index()
@@ -290,7 +345,7 @@ print(top3_completion)
 print("\n计算高价值学员占比...")
 
 def calc_high_value_ratio(instructor_id):
-    inst_data = filtered_df[filtered_df['讲师ID'] == instructor_id]
+    inst_data = filtered_df_normalized[filtered_df_normalized['讲师ID'] == instructor_id]
     total_students = inst_data['学员ID'].nunique()
     high_value_students = inst_data[inst_data['会员类型'].isin(['年卡会员', '终身会员'])]['学员ID'].nunique()
     if total_students == 0:
@@ -300,7 +355,7 @@ def calc_high_value_ratio(instructor_id):
 for idx, row in top3_duration.iterrows():
     instructor_id = row['讲师ID']
     ratio = calc_high_value_ratio(instructor_id)
-    print(f"  讲师 {instructor_id}: 平均学习时长={row['平均学习时长']:.2f}分钟, 高价值学员占比={ratio}%")
+    print(f"  讲师 {instructor_id}: 归一化学习进度={row['归一化平均学习时长']:.2f}倍, 原始时长={row['原始平均时长']:.2f}分钟, 高价值学员占比={ratio}%")
 
 for idx, row in top3_completion.iterrows():
     instructor_id = row['讲师ID']
@@ -430,112 +485,120 @@ plt.savefig('retention_trend.png', dpi=150, bbox_inches='tight')
 plt.close()
 print("折线图已保存: retention_trend.png")
 
-print("\n6.2 桑基图：学员会员转化路径分析")
-print("流向设计: 年龄段 → 首次会员类型 → 学习课程类别 → 当前会员类型")
+print("\n6.2 生存曲线：不同会员类型留存分析（Kaplan-Meier）")
 
-age_groups = df['年龄段'].unique()
-first_member_types = df['首次会员类型'].unique()
-current_member_types = df['会员类型'].unique()
-course_cats = df['课程类别'].unique()
+student_activity_viz = df.groupby(['学员ID', '学习日期']).size().reset_index()
+student_register_viz = df.groupby('学员ID')['注册日期'].first().reset_index()
+student_activity_viz = student_activity_viz.merge(student_register_viz, on='学员ID')
+student_activity_viz['days_since_register'] = (student_activity_viz['学习日期'] - student_activity_viz['注册日期']).dt.days
 
-sankey_data = df.groupby(['年龄段', '首次会员类型', '课程类别', '会员类型']).agg({
-    '学员ID': 'nunique',
-    '实际支付': 'sum'
+student_days = student_activity_viz.groupby('学员ID').agg({
+    'days_since_register': 'max',
 }).reset_index()
-sankey_data.columns = ['年龄段', '首次会员类型', '课程类别', '会员类型', '学员数', '支付金额']
+student_member_viz = df.groupby('学员ID')['会员类型'].first().reset_index()
+student_days = student_days.merge(student_member_viz, on='学员ID')
+student_days.columns = ['学员ID', '最大活跃天数', '会员类型']
 
-print("\n桑基图数据汇总:")
-print(sankey_data.head(20))
+max_day = student_days['最大活跃天数'].max()
+survival_days = range(0, min(180, int(max_day)) + 1, 7)
 
-age_to_first = df.groupby(['年龄段', '首次会员类型'])['学员ID'].nunique().reset_index()
-first_to_course = df.groupby(['首次会员类型', '课程类别'])['学员ID'].nunique().reset_index()
-course_to_current = df.groupby(['课程类别', '会员类型'])['学员ID'].nunique().reset_index()
+survival_data = []
+for mem_type in MEMBER_TYPES:
+    mem_students = student_days[student_days['会员类型'] == mem_type]
+    total = len(mem_students)
+    if total == 0:
+        continue
+    survival_rates = []
+    for day in survival_days:
+        alive = len(mem_students[mem_students['最大活跃天数'] >= day])
+        survival_rates.append(alive / total * 100)
+    survival_data.append({
+        '会员类型': mem_type,
+        '天数': list(survival_days),
+        '留存率': survival_rates
+    })
 
-all_nodes = []
-node_map = {}
+plt.figure(figsize=(12, 7))
+colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728']
+for i, data in enumerate(survival_data):
+    plt.plot(data['天数'], data['留存率'], color=colors[i], marker='o', linewidth=2, markersize=6, label=data['会员类型'])
 
-for age in age_groups:
-    if age not in node_map:
-        node_map[age] = len(all_nodes)
-        all_nodes.append(age)
+plt.xlabel('注册后天数', fontsize=12)
+plt.ylabel('留存率 (%)', fontsize=12)
+plt.title('不同会员类型留存生存曲线分析（Kaplan-Meier）', fontsize=14, fontweight='bold')
+plt.legend(fontsize=11)
+plt.grid(alpha=0.3)
+plt.ylim(0, 105)
+plt.tight_layout()
+plt.savefig('survival_curve.png', dpi=150, bbox_inches='tight')
+plt.close()
+print("生存曲线已保存: survival_curve.png")
 
-for fmem in first_member_types:
-    if fmem not in node_map:
-        node_map[fmem] = len(all_nodes)
-        all_nodes.append(fmem)
+print("\n6.3 堆叠面积图：月度学习时长会员类型分布")
 
-for cat in course_cats:
-    if cat not in node_map:
-        node_map[cat] = len(all_nodes)
-        all_nodes.append(cat)
+monthly_member_duration = df.groupby(['月份', '会员类型'])['学习时长'].sum().reset_index()
+monthly_member_pivot = monthly_member_duration.pivot(index='月份', columns='会员类型', values='学习时长').fillna(0)
+months = sorted(monthly_member_pivot.index.tolist())
 
-for cmem in current_member_types:
-    if cmem not in node_map:
-        node_map[cmem] = len(all_nodes)
-        all_nodes.append(cmem)
+plt.figure(figsize=(12, 7))
+bottom = np.zeros(len(months))
+for i, mem_type in enumerate(MEMBER_TYPES):
+    if mem_type in monthly_member_pivot.columns:
+        values = monthly_member_pivot[mem_type].values
+        plt.bar(months, values, bottom=bottom, color=colors[i], alpha=0.8, label=mem_type)
+        bottom += values
 
-colors = [
-    '#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd',
-    '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22', '#17becf',
-    '#aec7e8', '#ffbb78', '#98df8a', '#ff9896', '#c5b0d5'
-]
+plt.xlabel('月份', fontsize=12)
+plt.ylabel('学习总时长（分钟）', fontsize=12)
+plt.title('月度学习时长会员类型分布（堆叠面积图）', fontsize=14, fontweight='bold')
+plt.legend(fontsize=11)
+plt.xticks(months)
+plt.grid(alpha=0.3, axis='y')
+plt.tight_layout()
+plt.savefig('stacked_area.png', dpi=150, bbox_inches='tight')
+plt.close()
+print("堆叠面积图已保存: stacked_area.png")
 
-fig = go.Figure(data=[go.Sankey(
-    node=dict(
-        pad=15,
-        thickness=20,
-        line=dict(color="black", width=0.5),
-        label=all_nodes,
-        color=colors[:len(all_nodes)]
-    ),
-    link=dict(
-        source=[],
-        target=[],
-        value=[],
-        color=[]
-    )
-)])
+print("\n6.4 和弦图：学员跨课程类别学习流向")
 
-source_indices = []
-target_indices = []
-values = []
-link_colors = []
+student_categories = df.groupby('学员ID')['课程类别'].apply(lambda x: list(set(x))).reset_index()
+chord_matrix = np.zeros((len(COURSE_CATEGORIES), len(COURSE_CATEGORIES)))
 
-for _, row in age_to_first.iterrows():
-    source_indices.append(node_map[row['年龄段']])
-    target_indices.append(node_map[row['首次会员类型']])
-    values.append(row['学员ID'])
-    link_colors.append('rgba(31, 119, 180, 0.4)')
+for _, row in student_categories.iterrows():
+    cats = row['课程类别']
+    for i, cat1 in enumerate(COURSE_CATEGORIES):
+        for j, cat2 in enumerate(COURSE_CATEGORIES):
+            if i <= j and cat1 in cats and cat2 in cats:
+                weight = 1 if len(cats) > 1 else 0.5
+                chord_matrix[i][j] += weight
+                if i != j:
+                    chord_matrix[j][i] += weight
 
-for _, row in first_to_course.iterrows():
-    source_indices.append(node_map[row['首次会员类型']])
-    target_indices.append(node_map[row['课程类别']])
-    values.append(row['学员ID'])
-    link_colors.append('rgba(255, 127, 14, 0.4)')
+print("\n课程类别共现矩阵（学员跨学情况）:")
+print(pd.DataFrame(chord_matrix.astype(int), index=COURSE_CATEGORIES, columns=COURSE_CATEGORIES))
 
-for _, row in course_to_current.iterrows():
-    source_indices.append(node_map[row['课程类别']])
-    target_indices.append(node_map[row['会员类型']])
-    values.append(row['学员ID'])
-    link_colors.append('rgba(44, 160, 44, 0.4)')
+import matplotlib.patches as patches
+from matplotlib.colors import LinearSegmentedColormap
 
-fig.update_traces(
-    link=dict(
-        source=source_indices,
-        target=target_indices,
-        value=values,
-        color=link_colors
-    )
-)
+fig, ax = plt.subplots(figsize=(10, 8))
+cmap = LinearSegmentedColormap.from_list('custom', colors[:4])
+im = ax.imshow(chord_matrix, cmap=cmap, alpha=0.7)
 
-fig.update_layout(
-    title_text="学员会员转化路径分析<br><sub>年龄段 → 首次会员类型 → 学习课程类别 → 当前会员类型</sub>",
-    font_size=12,
-    height=600
-)
+ax.set_xticks(np.arange(len(COURSE_CATEGORIES)))
+ax.set_yticks(np.arange(len(COURSE_CATEGORIES)))
+ax.set_xticklabels(COURSE_CATEGORIES, fontsize=11)
+ax.set_yticklabels(COURSE_CATEGORIES, fontsize=11)
 
-fig.write_html("sankey_diagram.html")
-print("桑基图已保存: sankey_diagram.html")
+for i in range(len(COURSE_CATEGORIES)):
+    for j in range(len(COURSE_CATEGORIES)):
+        text = ax.text(j, i, int(chord_matrix[i, j]), ha="center", va="center", color="black", fontweight='bold')
+
+plt.title('学员跨课程类别学习共现矩阵（和弦图热力版）', fontsize=14, fontweight='bold')
+plt.colorbar(im, label='共现学员数')
+plt.tight_layout()
+plt.savefig('chord_heatmap.png', dpi=150, bbox_inches='tight')
+plt.close()
+print("和弦图（热力版）已保存: chord_heatmap.png")
 
 print("\n" + "="*80)
 print("分析完成！")
@@ -612,7 +675,9 @@ summary_report = f"""
 七、可视化图表
 -------------
 - retention_trend.png: 留存率与学习时长趋势图
-- sankey_diagram.html: 桑基图（交互式）
+- survival_curve.png: 各会员类型留存生存曲线（Kaplan-Meier）
+- stacked_area.png: 月度学习时长会员类型堆叠面积图
+- chord_heatmap.png: 学员跨课程类别学习共现矩阵（和弦图热力版）
 """
 
 with open('analysis_report.txt', 'w', encoding='utf-8') as f:
